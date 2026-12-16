@@ -39,7 +39,7 @@ GEMINI_MODELS = [m.strip() for m in _env(
 
 MAX_DAILY_CALLS = 200
 USAGE_FILE = "usage.json"
-MIN_SECONDS_BETWEEN_CALLS = 4.0
+MIN_SECONDS_BETWEEN_CALLS = 6.0   # free-tier friendly (~10 requests/minute max)
 
 # --- Script -------------------------------------------------------------------
 # Shorter = higher completion rate. ~35-45 s at the Kokoro speed below.
@@ -55,12 +55,17 @@ SCENE_GAP_SECONDS = 0.12       # breath between scenes
 # Minimum embedding similarity between a scene's visual description and a
 # stock asset's tags/title before it is even considered.
 MIN_SEMANTIC_SCORE = 0.30
+# If the thumbnail check rejects everything AND no AI image can be made, a clip this
+# close in meaning is still used instead of a blank gradient.
+STRONG_SEMANTIC_SCORE = 0.45
 CANDIDATES_PER_SCENE_FOR_VISION = 4
 # Ask Gemini to look at thumbnails and pick the asset that really shows the scene.
 VISION_RERANK = _env_bool("VISION_RERANK", True)
 # "pollinations" or "gemini" (Gemini image model; may need a paid tier).
+# Gemini image models have no free-tier quota (every call returned 429), so they are
+# opt-in: AI_IMAGE_PROVIDERS="pollinations,gemini" only with a paid Gemini key.
 AI_IMAGE_PROVIDERS = [p.strip() for p in _env(
-    "AI_IMAGE_PROVIDERS", default="pollinations,gemini").split(",") if p.strip()]
+    "AI_IMAGE_PROVIDERS", default="pollinations").split(",") if p.strip()]
 GEMINI_IMAGE_MODEL = _env("GEMINI_IMAGE_MODEL", default="gemini-2.5-flash-image")
 
 # --- Animations ---------------------------------------------------------------
@@ -77,7 +82,10 @@ DEPTH_MODEL = _env("DEPTH_MODEL", default="depth-anything/Depth-Anything-V2-Smal
 # "illustrated": every footage shot is an AI image in ONE fixed art style (cohesive,
 #                branded look; animated with parallax). Stock footage is the fallback.
 # "footage":     stock video first, AI images only when nothing matches (old behaviour).
-VISUAL_MODE = _env("VISUAL_MODE", default="illustrated")
+# Default: illustrated only when a Pollinations API key is configured. The keyless
+# endpoint answers most requests with HTTP 402 (payment required), so without a key
+# the engine uses stock footage first, as v3 did.
+VISUAL_MODE = _env("VISUAL_MODE", default="illustrated" if POLLINATIONS_API_KEY else "footage")
 ART_STYLE = _env("ART_STYLE", default=(
     "stylized 3D illustration for a premium science explainer, soft global illumination, "
     "smooth matte materials, vivid harmonious colors, subtle rim light, gentle depth of field, "

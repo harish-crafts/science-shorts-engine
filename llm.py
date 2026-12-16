@@ -22,6 +22,20 @@ session = requests.Session()
 _API = "https://generativelanguage.googleapis.com/v1beta/models"
 _last_call = 0.0
 _dead_models = set()
+last_status = {}       # model -> last HTTP status (used to stop calling quota-less models)
+_cooldown = {}         # model -> time.time() until which it is skipped (after 429/503)
+
+
+def _retry_delay(res, default):
+    """Seconds Google asks us to wait (error.details[].retryDelay like "11s"), else default."""
+    try:
+        for d in res.json().get("error", {}).get("details", []):
+            v = str(d.get("retryDelay", ""))
+            if v.endswith("s"):
+                return max(default, min(120.0, float(v[:-1])))
+    except Exception:
+        pass
+    return default
 
 
 def _check_daily_limit():
@@ -75,7 +89,7 @@ def _post(model, body, timeout):
 
 
 def generate(parts, *, json_mode=True, temperature=0.7, timeout=120,
-             models=None, extra_config=None):
+             models=None, extra_config=None, attempts=3):
     """Call Gemini with a list of parts. Returns text (or parsed JSON if json_mode)."""
     if not GEMINI_KEY:
         print("🚨 GEMINI_KEY is not set.")
@@ -91,9 +105,10 @@ def generate(parts, *, json_mode=True, temperature=0.7, timeout=120,
     body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
 
     _check_daily_limit()
-    for attempt in range(3):
-        for model in (models or GEMINI_MODELS):
-            if model in _dead_models:
+    pool = models or GEMINI_MODELS
+    for attempt in range(attempts):
+        for model in pool:
+            if model in _dead_models or _cooldown.get(model, 0) > time.time():
                 continue
             _throttle()
             try:
@@ -105,8 +120,14 @@ def generate(parts, *, json_mode=True, temperature=0.7, timeout=120,
                 print(f"   ⚠️ {model} unavailable, skipping it from now on.")
                 _dead_models.add(model)
                 continue
-            if res.status_code == 429:
-                print(f"   ⏳ {model} rate limited, trying next model...")
+            if res.status_code in (429, 503):
+                # 429 = our quota/rate limit, 503 = Google overloaded ("high demand").
+                # Either way: rest this model for a while and use the next one.
+                last_status[model] = res.status_code
+                wait = _retry_delay(res, 45.0 if res.status_code == 429 else 30.0)
+                _cooldown[model] = time.time() + wait
+                why = "rate limited" if res.status_code == 429 else "busy (503)"
+                print(f"   ⏳ {model} {why}; resting it {wait:.0f}s, using the next model")
                 continue
             if res.status_code != 200:
                 print(f"   ⚠️ {model}: HTTP {res.status_code} {res.text[:200]}")
@@ -127,7 +148,11 @@ def generate(parts, *, json_mode=True, temperature=0.7, timeout=120,
             if parsed is not None:
                 return parsed
             print(f"   ⚠️ {model}: response was not valid JSON, retrying.")
-        time.sleep(8 * (attempt + 1))
+        if attempt + 1 < attempts:
+            # every model is resting or failed: wait for the first one to come back
+            live = [_cooldown.get(m, 0) for m in pool if m not in _dead_models]
+            soonest = min(live) - time.time() if live else 0
+            time.sleep(min(60.0, max(8.0 * (attempt + 1), soonest)))
     return None
 
 

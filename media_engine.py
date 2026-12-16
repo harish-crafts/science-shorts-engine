@@ -27,7 +27,8 @@ import urllib.parse
 
 from config import (PEXELS_KEY, PIXABAY_KEY, POLLINATIONS_API_KEY, MIN_SEMANTIC_SCORE,
                     CANDIDATES_PER_SCENE_FOR_VISION, VISION_RERANK, AI_IMAGE_PROVIDERS,
-                    GEMINI_IMAGE_MODEL, GEMINI_KEY, SPLIT_SHOT_SECONDS, ART_STYLE)
+                    GEMINI_IMAGE_MODEL, GEMINI_KEY, SPLIT_SHOT_SECONDS, ART_STYLE,
+                    STRONG_SEMANTIC_SCORE)
 from net import session, download
 import llm
 
@@ -343,7 +344,22 @@ def _is_image(path):
     return head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or head[8:12] == b"WEBP"
 
 
+# Pollinations limits: the keyless endpoint allows ~1 request / 15 s; a free key
+# (enter.pollinations.ai) allows much faster use. Requests are serialized and spaced
+# so parallel scene workers never burst past the limit (bursts came back as HTTP 402).
+_poll_lock = threading.Lock()
+_poll_last = 0.0
+_poll_402 = {}                 # endpoint -> count of 402/401/403 answers
+_blocked_endpoints = set()
+_gemini_image_off = False
+
+
+def _poll_interval():
+    return 5.0 if POLLINATIONS_API_KEY else 16.0
+
+
 def _pollinations(prompt, path):
+    global _poll_last
     q = urllib.parse.quote(prompt[:1200], safe="")
     seed = random.randint(1, 10**8)
     urls = []
@@ -353,21 +369,69 @@ def _pollinations(prompt, path):
     urls.append(f"https://image.pollinations.ai/prompt/{q}?width=1080&height=1920&model=flux"
                 f"&nologo=true&seed={seed}")
     for url in urls:
+        endpoint = url.split("/")[2]
         for _ in range(2):
-            if download(url, path, timeout=120) and _is_image(path):
+            if endpoint in _blocked_endpoints:
+                break
+            with _poll_lock:                       # one request at a time, spaced
+                wait = _poll_interval() - (time.time() - _poll_last)
+                if wait > 0:
+                    time.sleep(wait)
+                status = _download_status(url, path)
+                _poll_last = time.time()
+            if status == 200 and _is_image(path):
                 return True
-            time.sleep(4)
+            if status in (401, 402, 403):
+                # 402 = insufficient balance / over the free limit. Give it one spaced
+                # retry; after 3 such answers stop using this endpoint for the run.
+                _poll_402[endpoint] = _poll_402.get(endpoint, 0) + 1
+                if _poll_402[endpoint] >= 3 and endpoint not in _blocked_endpoints:
+                    print(f"   🚫 {endpoint} keeps answering {status}; not using it again this run"
+                          + ("" if POLLINATIONS_API_KEY else " (a free POLLINATIONS_API_KEY lifts this)"))
+                    _blocked_endpoints.add(endpoint)
+            elif status != 200:
+                print(f"   ⚠️ {endpoint} answered {status}")
+    return False
+
+
+def _download_status(url, path):
+    """Like net.download but returns the HTTP status (0 on network error)."""
+    try:
+        with session.get(url, stream=True, timeout=120) as res:
+            if res.status_code != 200:
+                return res.status_code
+            with open(path, "wb") as f:
+                for chunk in res.iter_content(1024 * 256):
+                    f.write(chunk)
+            return 200
+    except Exception:
+        return 0
+
+
+def ai_images_available():
+    """False once every configured image provider has been shut off for this run."""
+    for p in AI_IMAGE_PROVIDERS:
+        if p == "pollinations":
+            endpoints = {"image.pollinations.ai"} | ({"gen.pollinations.ai"} if POLLINATIONS_API_KEY else set())
+            if not endpoints <= _blocked_endpoints:
+                return True
+        if p == "gemini" and GEMINI_KEY and not _gemini_image_off:
+            return True
     return False
 
 
 def _gemini_image(prompt, path):
-    if not GEMINI_KEY:
+    global _gemini_image_off
+    if not GEMINI_KEY or _gemini_image_off:
         return False
     import base64
     parts = llm.generate(
         [{"text": prompt}],
-        json_mode=False, temperature=0.8, models=[GEMINI_IMAGE_MODEL], timeout=180,
+        json_mode=False, temperature=0.8, models=[GEMINI_IMAGE_MODEL], timeout=180, attempts=1,
         extra_config={"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "9:16"}})
+    if not parts and llm.last_status.get(GEMINI_IMAGE_MODEL) == 429:
+        print(f"   🚫 {GEMINI_IMAGE_MODEL} has no quota on this key; not using it again this run")
+        _gemini_image_off = True
     for p in parts or []:
         data = (p.get("inlineData") or p.get("inline_data") or {}).get("data")
         if data:
@@ -448,6 +512,13 @@ def illustrate(scenes, durations, work_dir, skip=frozenset()):
             return dict(pool.map(lambda kv: make(kv[0], kv[1][0]), batch.items()))
 
     made = run(jobs)
+    ok_count = sum(1 for p in made.values() if p)
+    if ok_count < max(2, len(jobs) // 2):
+        # Image service unavailable (e.g. 402 without a key): don't burn time and quota
+        # on redraws — use stock footage for the whole video instead.
+        print(f"   ⚠️ Only {ok_count}/{len(jobs)} illustrations could be made; "
+              f"switching this video to stock footage.")
+        return find_media(scenes, durations, work_dir, skip=skip)
     bad = _qa_images({k: (p, jobs[k][1]) for k, p in made.items() if p}, work_dir)
     retry = {k: (f"{jobs[k][0]}, clearly showing {jobs[k][1]}", jobs[k][1])
              for k in jobs if not made.get(k) or k in bad}
@@ -523,6 +594,7 @@ def find_media(scenes, durations, work_dir, skip=frozenset()):
               + (f" — best: [{top['source']} {top['kind']}] '{top['text'][:50]}' ({top['score']})" if top else ""))
 
     order = {i: [c["id"] for c in r] for i, r in enumerate(ranked_lists)}
+    embed_order = {i: list(ids) for i, ids in order.items()}   # kept as a last resort
     if VISION_RERANK and GEMINI_KEY and any(ranked_lists):
         print("👁️ Gemini is checking thumbnails for real relevance...")
         try:
@@ -561,9 +633,27 @@ def find_media(scenes, durations, work_dir, skip=frozenset()):
             results.append(media)
             continue
         path = os.path.join(work_dir, f"scene_{i}_ai.jpg")
-        print(f"   🎨 scene {i}: no stock match, generating: {scene['image_prompt'][:70]}...")
-        if generate_ai_image(scene["image_prompt"], path):
-            results.append({"kind": "image", "path": path, "source": "AI"})
+        if ai_images_available():
+            print(f"   🎨 scene {i}: no approved stock, generating: {scene['image_prompt'][:70]}...")
+            if generate_ai_image(scene["image_prompt"], path):
+                results.append({"kind": "image", "path": path, "source": "AI"})
+                continue
+        # Last resort before a plain gradient: the best clip by meaning, if it is a strong
+        # match (e.g. the hook's 0.66 "naked mole rat" clip that the strict check refused).
+        fallback = None
+        for cid in embed_order.get(i, []):
+            c = by_id.get(cid)
+            if c and cid not in used and c.get("sim", 0) >= STRONG_SEMANTIC_SCORE:
+                p_ = _fetch_asset(c, i, work_dir)
+                if p_:
+                    fallback = dict(c, path=p_)
+                    used.add(cid)
+                    break
+        if fallback:
+            print(f"   ↩️ scene {i}: using best semantic match — {fallback['text'][:60]} ({fallback['sim']})")
+            results.append({"kind": fallback["kind"], "path": fallback["path"],
+                            "source": fallback["source"]})
         else:
+            print(f"   ⚠️ scene {i}: nothing usable, using a gradient background")
             results.append({"kind": "color", "path": None, "source": "none"})
     return results

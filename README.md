@@ -49,6 +49,10 @@ python main.py --no-upload --topic https://www.sciencealert.com/some-article
 `GEMINI_KEY`, `PEXELS_KEY`, `PIXABAY_KEY`, `YOUTUBE_TOKEN` (required);
 `POLLINATIONS_API_KEY`, `INSTA_USER`, `INSTA_PASS` (optional).
 
+`POLLINATIONS_API_KEY` (free at enter.pollinations.ai) switches the channel to illustrated
+mode. Without it the keyless image endpoint is limited to about one image per 15 seconds,
+so the engine uses stock footage first. See CHANGELOG.md for version history.
+
 Run the workflow manually with **upload = false** to get the video as a
 downloadable artifact without posting it.
 
