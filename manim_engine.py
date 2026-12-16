@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 
+import numpy as np
+
 from config import (MANIM_ATTEMPTS, MANIM_TIMEOUT, FONTS_DIR, WIDTH, HEIGHT, FPS)
 import llm
 
@@ -90,7 +92,9 @@ Hard requirements:
 - First line of construct: `self.camera.background_color = "#070b1e"`.
 - Frame is vertical: visible x from -2.25 to 2.25, y from -4 to 4. Keep EVERYTHING inside
   x in [-2.0, 2.0] and y in [-0.8, 3.6] (the bottom part is covered by subtitles).
-  Scale objects to fit; nothing may go off-screen.
+  Make the drawing BIG: the main objects together should span at least 3.4 units wide and
+  2.5 units tall (most of that area). Small diagrams look like an empty screen on a phone.
+  Nothing may go off-screen.
 - Total time of all self.play(...) run_times plus self.wait(...) = {length:.1f} s. Start moving
   within 0.3 s; end with a self.wait() so it holds the final state.
 - No LaTeX is installed: never use Tex, MathTex, DecimalNumber, Integer, Variable, Matrix,
@@ -146,6 +150,80 @@ def _render(code, out_path, tmp):
     return True, ""
 
 
+BG_RGB = (7, 11, 30)          # "#070b1e"
+FIT_BOX = (60, 330, 1020, 1000)  # x0, y0, x1, y1: where the drawing should end up (safe zone)
+
+
+def _content_bbox(path, samples=8, small=(270, 480)):
+    """Union bounding box (in full-res pixels) of everything that isn't background."""
+    sw, sh = small
+    dur = 0.0
+    try:
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                    "-of", "csv=p=0", path], capture_output=True, text=True).stdout)
+    except ValueError:
+        return None
+    box = None
+    for k in range(samples):
+        t = dur * (k + 0.5) / samples
+        raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", path,
+                              "-frames:v", "1", "-vf", f"scale={sw}:{sh}", "-f", "rawvideo",
+                              "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+        if len(raw) < sw * sh * 3:
+            continue
+        img = np.frombuffer(raw, np.uint8).reshape(sh, sw, 3).astype(np.int16)
+        diff = np.abs(img - np.array(BG_RGB, np.int16)).max(axis=2) > 28
+        ys, xs = np.nonzero(diff)
+        if len(xs) < 20:
+            continue
+        b = (xs.min(), ys.min(), xs.max(), ys.max())
+        box = b if box is None else (min(box[0], b[0]), min(box[1], b[1]),
+                                     max(box[2], b[2]), max(box[3], b[3]))
+    if box is None:
+        return None
+    fx, fy = WIDTH / sw, HEIGHT / sh
+    return (box[0] * fx, box[1] * fy, (box[2] + 1) * fx, (box[3] + 1) * fy)
+
+
+def autofit(path):
+    """Scale the drawing up to fill the safe zone. Returns False if the render is ~empty.
+
+    LLM-written Manim scenes are often drawn far too small (one video showed a 5-second,
+    almost black screen with a tiny diagram in the middle) — a guaranteed swipe-away."""
+    box = _content_bbox(path)
+    if box is None:
+        return False
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    if bw * bh < 0.01 * WIDTH * HEIGHT:
+        print("   ⚠️ Manim render is almost empty")
+        if bw * bh < 0.002 * WIDTH * HEIGHT:
+            return False
+    fx0, fy0, fx1, fy1 = FIT_BOX
+    pad = 0.08
+    x0, y0 = max(0, x0 - bw * pad), max(0, y0 - bh * pad)
+    x1, y1 = min(WIDTH, x1 + bw * pad), min(HEIGHT, y1 + bh * pad)
+    bw, bh = x1 - x0, y1 - y0
+    scale = min((fx1 - fx0) / bw, (fy1 - fy0) / bh, 4.0)
+    if 0.9 < scale < 1.15 and fx0 <= x0 and x1 <= fx1 and fy0 <= y0 and y1 <= fy1:
+        return True                                    # already fills the safe zone
+    cw, ch = int(bw) // 2 * 2, int(bh) // 2 * 2
+    ow, oh = int(cw * scale) // 2 * 2, int(ch * scale) // 2 * 2
+    px = int((fx0 + fx1) / 2 - ow / 2)
+    py = int((fy0 + fy1) / 2 - oh / 2)
+    vf = (f"crop={cw}:{ch}:{int(x0)}:{int(y0)},scale={ow}:{oh}:flags=lanczos,"
+          f"pad={WIDTH}:{HEIGHT}:{px}:{py}:color=0x070b1e")
+    tmp = path + ".fit.mp4"
+    res = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-vf", vf,
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                          "-pix_fmt", "yuv420p", tmp], capture_output=True, text=True)
+    if res.returncode != 0:
+        return True                                    # keep the original rather than fail
+    os.replace(tmp, path)
+    print(f"   🔍 Manim drawing scaled x{scale:.1f} to fill the frame")
+    return True
+
+
 def render_manim(scene, length, out_path, render_fn=None):
     """Returns out_path on success, else None (caller falls back)."""
     if render_fn is None and importlib.util.find_spec("manim") is None:
@@ -164,6 +242,9 @@ def render_manim(scene, length, out_path, render_fn=None):
                 ok, err = render_fn(code, out_path, tmp)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+            if ok and not autofit(out_path):
+                ok, err = False, ("The animation is empty or nearly invisible. Draw LARGE, bright "
+                                  "shapes that fill x[-2,2] y[-0.8,3.6].")
             if ok:
                 print(f"   ✨ Manim animation rendered (attempt {attempt})")
                 return out_path

@@ -294,7 +294,7 @@ def draw_timeline(cv, t, L, p):
     events = p["events"][:5]
     cv.title(p.get("title", ""), t)
     n = len(events)
-    top, bottom = TOP + 230, BOTTOM - 40
+    top, bottom = TOP + 230, BOTTOM - 130     # last event's 2-line text must end above captions
     step = (bottom - top) / max(1, n - 1) if n > 1 else 0
     x_line = 230
     per = min(0.6, (L * 0.7) / n)

@@ -71,7 +71,10 @@ Reject: funding/policy/personnel news, conference or award announcements, produc
 opinion pieces, stories that only make sense with a chart, and repeat topics.
 
 For each pick give the angle: the specific surprising fact to lead with and the
-"so what" payoff. Do not exaggerate beyond what the summary supports.
+"so what" payoff. Lead with the most FAMOUS or VIVID element of the story — a place,
+event, animal or object millions already know (e.g. "Pompeii's volcano", "the Moon",
+"your brain") — not the technical method (e.g. "lead traces in ink"). Do not exaggerate
+beyond what the summary supports.
 
 Return JSON: {{"picks": [{{"index": 0, "hook_fact": "...", "payoff": "...", "why": "..."}}]}}"""
     out = llm.generate(prompt, temperature=0.4)
@@ -108,8 +111,12 @@ grammatical spoken sentence (6-20 words) that could be shown with one shot.
 
 Structure:
 1. HOOK (scene 1, 6-12 words): the most surprising concrete fact, stated plainly in the
-   first breath. It must make sense with zero context. No question-bait like "Did you know",
-   no greeting, no "In this video".
+   first breath. It must make sense with zero context and open a curiosity gap.
+   - Start with the famous/vivid anchor (a household-name place, event, creature or number),
+     never with the technique: "These scrolls survived Vesuvius — and AI just read them"
+     beats "Traces of lead in Roman ink may help unlock scrolls".
+   - No hedging words in the hook (may, could, might, traces, some, possibly); move any
+     uncertainty to a later line. No jargon. No "Did you know", greeting or "In this video".
 2. CONTEXT (1-2 scenes): who found it and where/how, briefly (e.g. "Researchers in Japan...").
 3. HOW IT WORKS (3-5 scenes): explain the mechanism step by step, simply, with one
    everyday analogy. Each sentence must follow logically from the one before.
@@ -178,7 +185,12 @@ particles, abstract lines) unless the line is literally about that.
 
 Choose a "kind" for each shot:
 - "footage" (default): real video/photo of a real subject. ALWAYS use footage for line 0
-  (the hook needs a striking real image) and for animals, people, places, machines.
+  and for animals, people, places, machines. Line 0 is the thumbnail moment: plan the
+  single most striking, BRIGHT, in-focus image of the famous anchor (an erupting volcano,
+  not a dim close-up of a shelf).
+- Match the story's era, culture and place exactly (Roman scrolls are Greek/Latin papyrus
+  rolls — never Egyptian hieroglyphs, Arabic or Chinese books). Never use medical imagery
+  (CT scanners, brain scans) unless the story is medical.
 - "template": an animated infographic, when the line is about a NUMBER, a SIZE or AMOUNT
   COMPARISON, a DATE SEQUENCE, a PROCESS, an ORBIT or one KEY TERM. Use real values from
   the narration only. Available templates and their params:
@@ -200,14 +212,16 @@ For each line return:
   (planets, moons, stars, galaxies, Earth from orbit, rockets, astronauts, spacecraft).
 - "prefer_ai": true if the shot cannot realistically be filmed (inside a cell, an atom,
   an extinct animal, the surface of an exoplanet, a specific mechanism).
-- "image_prompt": a detailed prompt for an image generator to draw this exact shot:
-  subject, action, setting, lighting, camera angle; scientifically accurate;
-  photorealistic (or clean 3D scientific render for microscopic/abstract things);
-  vertical 9:16 composition, subject centered, no text, no labels, no watermarks.
+- "image_prompt": what an illustrator should draw for this exact shot: the subject, what it
+  is doing, the setting and the camera framing (e.g. "extreme close-up", "wide shot from
+  below"). Scientifically accurate (right anatomy, right planet colours, right scale).
+  Describe CONTENT only — no art-style words, the channel's style is added automatically.
+- "image_prompt_2": a second, different framing of the same idea (closer or wider, another
+  angle or the next moment), used when the line is long enough for two shots.
 
 Return JSON: {{"shots": [{{"line": 0, "kind": "footage", "template": null, "params": null,
 "manim_brief": null, "visual": "...", "queries": ["..."], "space": false, "prefer_ai": false,
-"image_prompt": "..."}}]}} with exactly {len(scenes)} shots in order."""
+"image_prompt": "...", "image_prompt_2": "..."}}]}} with exactly {len(scenes)} shots in order."""
     out = llm.generate(prompt, temperature=0.4)
     shots = (out or {}).get("shots", []) if isinstance(out, dict) else []
     by_line = {}
@@ -248,6 +262,7 @@ Return JSON: {{"shots": [{{"line": 0, "kind": "footage", "template": null, "para
             "space": bool(shot.get("space", False)),
             "prefer_ai": bool(shot.get("prefer_ai", False)),
             "image_prompt": shot.get("image_prompt") or shot.get("visual") or narration,
+            "image_prompt_2": shot.get("image_prompt_2") or "",
         })
     return result
 
@@ -268,7 +283,11 @@ add one detail not in the title, then 4-6 relevant hashtags. 10-15 lowercase tag
 
 Also write "hook_text": the on-screen headline shown during the first 2.5 seconds,
 3-6 words, punchy, readable at a glance, true to the script, NOT a copy of the first
-spoken line (it complements it), e.g. "THIS ARM CAN TASTE", "OLDER THAN DINOSAURS".
+spoken line. It must create curiosity (a contrast, a question or an impossible-sounding
+claim), not summarise: "BURNED 2000 YEARS AGO. READ TODAY." beats "LEAD INK SAVES BURNT
+SCROLLS". Use the famous anchor, never jargon.
+The title must contain the famous anchor word people search for (e.g. Vesuvius, Pompeii,
+Mars, black hole) within the first 40 characters.
 
 Return JSON: {{"youtube_title": "...", "caption": "...", "youtube_tags": ["..."], "hook_text": "..."}}"""
     out = llm.generate(prompt, temperature=0.6)

@@ -73,6 +73,20 @@ MANIM_TIMEOUT = 180                                       # seconds per render a
 ENABLE_PARALLAX = _env_bool("ENABLE_PARALLAX", True)      # 2.5D motion on still images
 DEPTH_MODEL = _env("DEPTH_MODEL", default="depth-anything/Depth-Anything-V2-Small-hf")
 
+# --- Channel look ----------------------------------------------------------------
+# "illustrated": every footage shot is an AI image in ONE fixed art style (cohesive,
+#                branded look; animated with parallax). Stock footage is the fallback.
+# "footage":     stock video first, AI images only when nothing matches (old behaviour).
+VISUAL_MODE = _env("VISUAL_MODE", default="illustrated")
+ART_STYLE = _env("ART_STYLE", default=(
+    "stylized 3D illustration for a premium science explainer, soft global illumination, "
+    "smooth matte materials, vivid harmonious colors, subtle rim light, gentle depth of field, "
+    "clean uncluttered composition, deep blue-violet ambient background, main subject large "
+    "and centered in the upper two thirds of the frame, vertical 9:16, no text, no letters, "
+    "no labels, no watermark, no logo"))
+ENABLE_MASCOT = _env_bool("ENABLE_MASCOT", True)          # Nova, the recurring robot host
+MASCOT_NAME = "Nova"
+
 # --- Render -------------------------------------------------------------------
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 TRANSITION_SECONDS = 0.25      # length of "accent" transitions (most cuts are hard cuts)

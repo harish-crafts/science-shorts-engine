@@ -85,6 +85,22 @@ def plan_timeline(bounds, total, kinds=None):
     return offsets, lengths, transitions
 
 
+def _exposure_fix(src, at=0.5):
+    """Extra filter that lifts dark/murky footage (dark shots read as 'nothing here' on a
+    phone and get swiped). Returns '' if the shot is already bright enough."""
+    try:
+        res = subprocess.run(["ffmpeg", "-hide_banner", "-ss", f"{at}", "-i", src, "-frames:v", "1",
+                              "-vf", "scale=270:-2,signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+                              "-f", "null", "-"], capture_output=True, text=True, timeout=30)
+        yavg = float(res.stderr.split("YAVG=")[1].split()[0])
+    except Exception:
+        return ""
+    if yavg >= 75:
+        return ""
+    gamma, lift = (1.7, 0.05) if yavg < 45 else (1.35, 0.03)
+    return f"eq=gamma={gamma}:brightness={lift}:contrast=1.1:saturation=1.1,"
+
+
 def _still_to_clip(src, out, length, idx):
     w2, h2 = WIDTH * 2, HEIGHT * 2
     w, h = _probe_size(src)
@@ -97,6 +113,7 @@ def _still_to_clip(src, out, length, idx):
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
     else:
         vf = f"scale={w2}:{h2}:force_original_aspect_ratio=increase,crop={w2}:{h2}"
+    vf = _exposure_fix(src, at=0) + vf
     _run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-filter_complex", vf,
           "-frames:v", "1", "-q:v", "2", still], "preparing still")
 
@@ -124,7 +141,8 @@ def _still_to_clip(src, out, length, idx):
 
 def _video_to_clip(src, out, length, idx=0):
     cover = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase:flags=lanczos,"
-             f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,unsharp=5:5:0.4:5:5:0,{GRADE}")
+             f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,{_exposure_fix(src)}"
+             f"unsharp=5:5:0.4:5:5:0,{GRADE}")
     dur = 0.0
     try:
         dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -273,15 +291,23 @@ def sfx_events(offsets, transitions, kinds):
     return ev
 
 
-def final_mix(bg_video, voice_wav, subs_ass, music_file, total, out, sfx=()):
-    """Burn subtitles, duck music under the voice, add sound effects, normalize loudness."""
+def final_mix(bg_video, voice_wav, subs_ass, music_file, total, out, sfx=(), overlays=()):
+    """Mascot overlays, burned captions, ducked music, sound effects, loudness.
+    overlays: [(path_to_transparent_mov, start_seconds, x, y)] — drawn under the captions."""
     subs = subs_ass.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     fonts = FONTS_DIR.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    vf = f"[0:v]ass=filename='{subs}':fontsdir='{fonts}'[v]"
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", bg_video, "-i", voice_wav]
     fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
     af = f"[1:a]{fmt},asplit=2[vm][vsc];"
     n = 2
+    vf, base = "", "[0:v]"
+    for j, (path, start, x, y) in enumerate(overlays):
+        cmd += ["-i", path]
+        vf += (f"[{n}:v]setpts=PTS-STARTPTS+{start:.3f}/TB[m{j}];"
+               f"{base}[m{j}]overlay={x}:{y}:eof_action=pass[o{j}];")
+        base = f"[o{j}]"
+        n += 1
+    vf += f"{base}ass=filename='{subs}':fontsdir='{fonts}'[v]"
     beds = ["[vm]"]
     if music_file:
         cmd += ["-stream_loop", "-1", "-i", music_file]

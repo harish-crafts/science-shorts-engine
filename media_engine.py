@@ -27,7 +27,7 @@ import urllib.parse
 
 from config import (PEXELS_KEY, PIXABAY_KEY, POLLINATIONS_API_KEY, MIN_SEMANTIC_SCORE,
                     CANDIDATES_PER_SCENE_FOR_VISION, VISION_RERANK, AI_IMAGE_PROVIDERS,
-                    GEMINI_IMAGE_MODEL, GEMINI_KEY, SPLIT_SHOT_SECONDS)
+                    GEMINI_IMAGE_MODEL, GEMINI_KEY, SPLIT_SHOT_SECONDS, ART_STYLE)
 from net import session, download
 import llm
 
@@ -271,7 +271,10 @@ def rank_candidates(scene, cands, need_seconds):
 
 
 def _thumb_bytes(url, tmp):
-    if not url or not download(url, tmp, timeout=20, max_bytes=8 * 1024 * 1024):
+    """Small JPEG bytes from a URL or a local file path."""
+    if url and os.path.isfile(url):
+        tmp = url
+    elif not url or not download(url, tmp, timeout=20, max_bytes=8 * 1024 * 1024):
         return None
     small = tmp + ".s.jpg"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-vf",
@@ -296,9 +299,13 @@ def vision_rerank(scenes, ranked_lists, work_dir):
         parts = [{"text": "You are checking B-roll for a science video. For each scene, look at "
                           "the numbered candidate thumbnails and rank ONLY the ones that clearly "
                           "show the described subject (right animal/object/place, not just a "
-                          "similar mood). Exclude anything with visible text, logos, watermarks, "
-                          "people posing for the camera when the scene is not about people, or "
-                          "the wrong subject. An empty list means none fit.\n"}]
+                          "similar mood). Be strict. Exclude: the wrong era, culture or place "
+                          "(e.g. Egyptian hieroglyphs or Arabic/Chinese books for a Roman story); "
+                          "medical imagery (CT scanners, brain scans, X-ray films) unless the "
+                          "scene is medical; visible text, magazine titles, brand names, logos or "
+                          "watermarks; people posing for the camera when the scene is not about "
+                          "people; dark, murky or out-of-focus shots. For scene 0 (the hook) only "
+                          "accept a bright, sharp, striking image. An empty list means none fit.\n"}]
         labels = {}
         for i in chunk:
             parts.append({"text": f"\nSCENE {i}: narration \"{scenes[i]['text']}\" — wanted shot: "
@@ -337,9 +344,7 @@ def _is_image(path):
 
 
 def _pollinations(prompt, path):
-    full = (prompt.strip().rstrip(".") + ". Vertical 9:16, photorealistic, sharp focus, "
-            "natural colors, no text, no watermark")[:900]
-    q = urllib.parse.quote(full, safe="")
+    q = urllib.parse.quote(prompt[:1200], safe="")
     seed = random.randint(1, 10**8)
     urls = []
     if POLLINATIONS_API_KEY:
@@ -360,7 +365,7 @@ def _gemini_image(prompt, path):
         return False
     import base64
     parts = llm.generate(
-        [{"text": prompt + "\nVertical 9:16 photo-quality image. No text, labels or watermarks."}],
+        [{"text": prompt}],
         json_mode=False, temperature=0.8, models=[GEMINI_IMAGE_MODEL], timeout=180,
         extra_config={"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "9:16"}})
     for p in parts or []:
@@ -372,13 +377,112 @@ def _gemini_image(prompt, path):
     return False
 
 
-def generate_ai_image(prompt, path):
+def generate_ai_image(prompt, path, styled=False):
+    """styled=True: the channel's fixed ART_STYLE (illustrated mode); else photoreal."""
+    base = prompt.strip().rstrip(".")
+    if styled:
+        full = f"{base}. {ART_STYLE}"
+    else:
+        full = f"{base}. Vertical 9:16, photorealistic, sharp focus, natural colors, no text, no watermark"
     for provider in AI_IMAGE_PROVIDERS:
         fn = {"pollinations": _pollinations, "gemini": _gemini_image}.get(provider)
-        if fn and fn(prompt, path):
+        if fn and fn(full, path):
             print(f"   🎨 AI image via {provider}")
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Illustrated mode: one art style for the whole video
+# ---------------------------------------------------------------------------
+def _qa_images(items, work_dir):
+    """Gemini checks each generated image against its shot. Returns set of bad keys."""
+    if not (VISION_RERANK and GEMINI_KEY) or not items:
+        return set()
+    parts = [{"text": "You are the art director of a science channel. For each image, decide if it "
+                      "clearly and accurately shows the requested shot (right subject, no garbled "
+                      "anatomy or objects, no text/letters/watermarks, not empty or abstract mush, "
+                      "right era/culture/place, bright enough to read on a phone). "
+                      "Be strict about scientific and historical accuracy, lenient about artistic "
+                      "details.\n"}]
+    keys = []
+    for key, (path, want) in items.items():
+        img = _thumb_bytes(os.path.abspath(path), os.path.join(work_dir, f"qa_{key}"))
+        if not img:
+            continue
+        keys.append(key)
+        parts.append({"text": f"\nimage {key} — requested: {want}"})
+        parts.append(llm.image_part(img))
+    if not keys:
+        return set()
+    parts.append({"text": '\nReturn JSON: {"results": [{"image": "<key>", "ok": true, "problem": ""}]}'})
+    out = llm.generate(parts, temperature=0.1, timeout=150)
+    bad = set()
+    for r in (out or {}).get("results", []) if isinstance(out, dict) else []:
+        if str(r.get("image")) in keys and r.get("ok") is False:
+            bad.add(str(r["image"]))
+            print(f"   🧐 art director rejected image {r['image']}: {str(r.get('problem'))[:80]}")
+    return bad
+
+
+def illustrate(scenes, durations, work_dir, skip=frozenset()):
+    """Every footage scene becomes 1-2 images in the channel's art style.
+    Scenes whose images fail fall back to stock search. Same return shape as find_media."""
+    os.makedirs(work_dir, exist_ok=True)
+    jobs = {}
+    for i, sc in enumerate(scenes):
+        if i in skip:
+            continue
+        jobs[f"{i}a"] = (sc["image_prompt"], sc["visual"])
+        if durations[i] > SPLIT_SHOT_SECONDS:
+            jobs[f"{i}b"] = (sc.get("image_prompt_2") or f"{sc['image_prompt']}, extreme close-up detail",
+                             sc["visual"])
+    print(f"🎨 Illustrating {len(jobs)} shots in the channel art style...")
+
+    def make(key, prompt):
+        path = os.path.join(work_dir, f"illus_{key}.jpg")
+        return key, (path if generate_ai_image(prompt, path, styled=True) else None)
+
+    def run(batch):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            return dict(pool.map(lambda kv: make(kv[0], kv[1][0]), batch.items()))
+
+    made = run(jobs)
+    bad = _qa_images({k: (p, jobs[k][1]) for k, p in made.items() if p}, work_dir)
+    retry = {k: (f"{jobs[k][0]}, clearly showing {jobs[k][1]}", jobs[k][1])
+             for k in jobs if not made.get(k) or k in bad}
+    if retry:
+        print(f"   🔁 Redrawing {len(retry)} shot(s)...")
+        for k, p in run(retry).items():
+            made[k] = p
+        still_bad = _qa_images({k: (made[k], jobs[k][1]) for k in retry if made.get(k)}, work_dir)
+        for k in still_bad:
+            made[k] = None
+
+    results, fallback = [], set()
+    for i in range(len(scenes)):
+        if i in skip:
+            results.append(None)
+            continue
+        a, b = made.get(f"{i}a"), made.get(f"{i}b")
+        if not a and b:
+            a, b = b, None
+        if not a:
+            results.append(None)
+            fallback.add(i)
+            continue
+        media = {"kind": "image", "path": a, "source": "Illustration"}
+        if b:
+            media["alt"] = {"kind": "image", "path": b, "source": "Illustration"}
+        results.append(media)
+
+    if fallback:
+        print(f"   ↩️ {len(fallback)} scene(s) fall back to stock footage")
+        stock = find_media(scenes, durations, work_dir,
+                           skip=frozenset(i for i in range(len(scenes)) if i not in fallback))
+        for i in fallback:
+            results[i] = stock[i]
+    return results
 
 
 # ---------------------------------------------------------------------------

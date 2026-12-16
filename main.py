@@ -19,10 +19,11 @@ import subprocess
 import sys
 from datetime import datetime
 
-from config import OUTPUT_DIR, WORK_DIR, MUSIC_DIR
+from config import OUTPUT_DIR, WORK_DIR, MUSIC_DIR, VISUAL_MODE, ENABLE_MASCOT, MASCOT_NAME
 from ai_agents import generate_unified_content
 from audio_engine import synthesize_voice, get_audio_duration, word_timings, create_ass_subtitles
-from media_engine import find_media
+from media_engine import find_media, illustrate
+from mascot import plan_appearances, render_appearance
 from animations import render_template
 from manim_engine import render_manim
 from video_engine import plan_timeline, render_clip, assemble, final_mix, sfx_events
@@ -77,7 +78,10 @@ def build_video(data, work_dir, synth=None):
     print(f"⏱️ Voiceover {total:.1f}s across {len(scenes)} scenes")
 
     animated = render_animations(scenes, lengths, work_dir)
-    found = find_media(scenes, lengths, work_dir, skip=set(animated))
+    if VISUAL_MODE == "illustrated":
+        found = illustrate(scenes, lengths, work_dir, skip=set(animated))
+    else:
+        found = find_media(scenes, lengths, work_dir, skip=set(animated))
     media = [animated.get(i) or found[i] for i in range(len(scenes))]
     final_kinds = ["template" if m["source"] == "Template" else
                    "manim" if m["source"] == "Manim" else "footage" for m in media]
@@ -106,8 +110,18 @@ def build_video(data, work_dir, synth=None):
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out = os.path.join(OUTPUT_DIR, f"short_{datetime.now():%Y%m%d_%H%M%S}.mp4")
-    print("🔥 Final mix: captions, music ducking, sound effects, loudness...")
-    final_mix(bg, voice, subs, music, total, out, sfx=sfx_events(offsets, transitions, final_kinds))
+    overlays = []
+    if ENABLE_MASCOT:
+        for j, (start, dur, mood, x, y, flip) in enumerate(plan_appearances(bounds, final_kinds, total)):
+            path = render_appearance(mood, dur, os.path.join(work_dir, f"nova_{j}.mov"), flip)
+            if path:
+                overlays.append((path, start, x, y))
+        if overlays:
+            print(f"🤖 {MASCOT_NAME} appears {len(overlays)} times")
+
+    print("🔥 Final mix: mascot, captions, music ducking, sound effects, loudness...")
+    final_mix(bg, voice, subs, music, total, out,
+              sfx=sfx_events(offsets, transitions, final_kinds), overlays=overlays)
 
     sources = sorted({m["source"] for m in media})
     print(f"🖼️ Visual sources used: {', '.join(sources)}")
