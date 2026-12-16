@@ -1,0 +1,22 @@
+# Install CPU-only torch first to keep CI fast:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch
+sentence-transformers
+faster-whisper
+kokoro>=0.9.4
+soundfile
+numpy
+requests
+feedparser
+trafilatura
+google-api-python-client
+google-auth
+google-auth-oauthlib
+instagrapi
+
+# animations
+manim
+pycairo
+opencv-python-headless
+transformers
+pillow

@@ -1,0 +1,11 @@
+# secrets / login state — never commit
+.env
+session.json
+youtube_token.json
+client_secret*.json
+
+# build products
+work/
+output/
+*.pyc
+__pycache__/

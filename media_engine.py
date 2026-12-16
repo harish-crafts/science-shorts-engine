@@ -1,0 +1,465 @@
+"""Finds the right visual for every scene.
+
+Pipeline per scene:
+  1. Search several sources with the visual director's 3 literal queries:
+     Pexels videos + photos, Pixabay videos + photos, NASA image library (space shots).
+  2. Score every candidate by meaning (sentence embeddings) against the scene's
+     *visual description*, plus small bonuses (motion, portrait, resolution).
+  3. Gemini looks at the thumbnails of the top candidates and ranks the ones that
+     actually show the subject (tags alone are noisy).
+  4. Anything with no good match gets an AI image drawn from a precise prompt.
+
+Bugs this replaces:
+  * main.py used an undefined `session`, so every stock search raised NameError,
+    was swallowed by `except: pass`, and every scene fell back to AI images.
+  * candidates were scored against narration fragments ("Completely shatter.")
+    and against the Pexels URL including "https www pexels com video 12345".
+  * Pixabay results had to be >=1080x1920 portrait; almost none are, so it never hit.
+"""
+import concurrent.futures
+import os
+import random
+import re
+import subprocess
+import threading
+import time
+import urllib.parse
+
+from config import (PEXELS_KEY, PIXABAY_KEY, POLLINATIONS_API_KEY, MIN_SEMANTIC_SCORE,
+                    CANDIDATES_PER_SCENE_FOR_VISION, VISION_RERANK, AI_IMAGE_PROVIDERS,
+                    GEMINI_IMAGE_MODEL, GEMINI_KEY, SPLIT_SHOT_SECONDS)
+from net import session, download
+import llm
+
+_model = None
+_model_lock = threading.Lock()
+_STOP = set("a an the of in on at to for with and or is are was were be by from into "
+            "its it this that as over under near".split())
+
+
+# ---------------------------------------------------------------------------
+# Similarity
+# ---------------------------------------------------------------------------
+def _embedder():
+    global _model
+    with _model_lock:
+        if _model is None:
+            try:
+                from sentence_transformers import SentenceTransformer
+                print("🧠 Loading semantic embedding model...")
+                _model = SentenceTransformer("all-MiniLM-L6-v2")
+            except Exception as exc:
+                print(f"⚠️ Embeddings unavailable ({exc.__class__.__name__}); using keyword overlap.")
+                _model = False
+    return _model
+
+
+def _words(text):
+    out = set()
+    for w in re.findall(r"[a-z]+", (text or "").lower()):
+        if w in _STOP or len(w) < 3:
+            continue
+        out.add(w[:-1] if w.endswith("s") and len(w) > 4 else w)
+    return out
+
+
+def similarity_scores(query, texts):
+    if not texts:
+        return []
+    model = _embedder()
+    if model:
+        from sentence_transformers import util
+        q = model.encode(query, convert_to_tensor=True)
+        c = model.encode(texts, convert_to_tensor=True, batch_size=64)
+        return util.cos_sim(q, c)[0].tolist()
+    qw = _words(query)
+    return [len(qw & _words(t)) / max(1, min(len(qw), 6)) for t in texts]
+
+
+# ---------------------------------------------------------------------------
+# Sources -> list of candidate dicts
+# ---------------------------------------------------------------------------
+def _pexels_slug(url):
+    m = re.search(r"/(?:video|photo)/([^/]+)/?$", url or "")
+    slug = m.group(1) if m else ""
+    slug = re.sub(r"-?\d+$", "", slug)
+    return slug.replace("-", " ").strip()
+
+
+def _pexels_videos(query):
+    if not PEXELS_KEY:
+        return []
+    try:
+        res = session.get("https://api.pexels.com/videos/search",
+                          params={"query": query, "per_page": 15, "size": "medium"},
+                          headers={"Authorization": PEXELS_KEY}, timeout=15)
+        videos = res.json().get("videos", []) if res.status_code == 200 else []
+    except Exception:
+        return []
+    out = []
+    for v in videos:
+        files = [f for f in v.get("video_files", [])
+                 if f.get("link") and f.get("width") and f.get("height")
+                 and "mp4" in (f.get("file_type") or "mp4")]
+        if not files:
+            continue
+        # Smallest file that is still >= 1080 on its short side; else the biggest one.
+        good = [f for f in files if min(f["width"], f["height"]) >= 1080]
+        best = min(good, key=lambda f: f["width"] * f["height"]) if good else \
+            max(files, key=lambda f: f["width"] * f["height"])
+        out.append({"id": f"pexels-v-{v['id']}", "kind": "video", "source": "Pexels",
+                    "url": best["link"], "thumb": v.get("image"),
+                    "text": _pexels_slug(v.get("url", "")),
+                    "w": best["width"], "h": best["height"],
+                    "duration": v.get("duration", 0)})
+    return out
+
+
+def _pexels_photos(query):
+    if not PEXELS_KEY:
+        return []
+    try:
+        res = session.get("https://api.pexels.com/v1/search",
+                          params={"query": query, "per_page": 12},
+                          headers={"Authorization": PEXELS_KEY}, timeout=15)
+        photos = res.json().get("photos", []) if res.status_code == 200 else []
+    except Exception:
+        return []
+    out = []
+    for p in photos:
+        src = p.get("src", {})
+        if not src.get("original"):
+            continue
+        out.append({"id": f"pexels-p-{p['id']}", "kind": "image", "source": "Pexels",
+                    "url": src["original"] + "?auto=compress&cs=tinysrgb&fit=max&w=2400&h=2400",
+                    "thumb": src.get("medium") or src.get("small"),
+                    "text": p.get("alt") or _pexels_slug(p.get("url", "")),
+                    "w": p.get("width", 0), "h": p.get("height", 0)})
+    return out
+
+
+def _pixabay_videos(query):
+    if not PIXABAY_KEY:
+        return []
+    try:
+        res = session.get("https://pixabay.com/api/videos/",
+                          params={"key": PIXABAY_KEY, "q": query[:100], "per_page": 15,
+                                  "safesearch": "true"}, timeout=15)
+        hits = res.json().get("hits", []) if res.status_code == 200 else []
+    except Exception:
+        return []
+    out = []
+    for h in hits:
+        sizes = h.get("videos", {})
+        options = [s for s in (sizes.get("large"), sizes.get("medium")) if s and s.get("url")]
+        options = [s for s in options if min(s.get("width", 0), s.get("height", 0)) >= 720]
+        if not options:
+            continue
+        best = options[0]
+        thumb = (sizes.get("small") or {}).get("thumbnail") or (sizes.get("tiny") or {}).get("thumbnail")
+        out.append({"id": f"pixabay-v-{h['id']}", "kind": "video", "source": "Pixabay",
+                    "url": best["url"], "thumb": thumb, "text": h.get("tags", ""),
+                    "w": best.get("width", 0), "h": best.get("height", 0),
+                    "duration": h.get("duration", 0)})
+    return out
+
+
+def _pixabay_photos(query):
+    if not PIXABAY_KEY:
+        return []
+    try:
+        res = session.get("https://pixabay.com/api/",
+                          params={"key": PIXABAY_KEY, "q": query[:100], "per_page": 12,
+                                  "image_type": "photo", "safesearch": "true"}, timeout=15)
+        hits = res.json().get("hits", []) if res.status_code == 200 else []
+    except Exception:
+        return []
+    return [{"id": f"pixabay-p-{h['id']}", "kind": "image", "source": "Pixabay",
+             "url": h.get("largeImageURL"), "thumb": h.get("webformatURL") or h.get("previewURL"),
+             "text": h.get("tags", ""), "w": h.get("imageWidth", 0), "h": h.get("imageHeight", 0)}
+            for h in hits if h.get("largeImageURL")]
+
+
+def _nasa_images(query):
+    """NASA Image and Video Library: free, no key, public domain. Great for space."""
+    try:
+        res = session.get("https://images-api.nasa.gov/search",
+                          params={"q": query, "media_type": "image", "page_size": 15}, timeout=15)
+        items = res.json().get("collection", {}).get("items", []) if res.status_code == 200 else []
+    except Exception:
+        return []
+    out = []
+    for it in items:
+        data = (it.get("data") or [{}])[0]
+        links = it.get("links") or []
+        nasa_id = data.get("nasa_id")
+        if not nasa_id or not links:
+            continue
+        text = " ".join([data.get("title", ""), " ".join(data.get("keywords", [])[:8]),
+                         (data.get("description") or "")[:200]])
+        out.append({"id": f"nasa-{nasa_id}", "kind": "image", "source": "NASA",
+                    "url": None, "collection": it.get("href"),
+                    "thumb": links[0].get("href"), "text": text, "w": 0, "h": 0})
+    return out
+
+
+def _resolve_nasa(cand):
+    try:
+        files = session.get(cand["collection"], timeout=15).json()
+    except Exception:
+        return None
+    files = [f.replace(" ", "%20") for f in files if isinstance(f, str)]
+    for tag in ("~large.jpg", "~orig.jpg", "~medium.jpg", "~large.png", "~orig.png"):
+        for f in files:
+            if f.lower().endswith(tag):
+                return f.replace("http://", "https://")
+    return None
+
+
+def gather_candidates(scene):
+    queries = scene["queries"]
+    jobs = []
+    for q in queries:
+        jobs += [(_pexels_videos, q), (_pixabay_videos, q)]
+    for q in queries[:2]:
+        jobs += [(_pexels_photos, q), (_pixabay_photos, q)]
+        if scene.get("space"):
+            jobs.append((_nasa_images, q))
+    found = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        for results in pool.map(lambda j: j[0](j[1]), jobs):
+            for c in results:
+                found.setdefault(c["id"], c)
+    return list(found.values())
+
+
+# ---------------------------------------------------------------------------
+# Ranking
+# ---------------------------------------------------------------------------
+def _quality_bonus(c, scene, need_seconds):
+    bonus = 0.0
+    w, h = c.get("w") or 0, c.get("h") or 0
+    if c["kind"] == "video":
+        bonus += 0.06
+        if c.get("duration", 0) >= need_seconds:
+            bonus += 0.02
+    if h and w:
+        if h > w:
+            bonus += 0.05                      # native vertical, no crop needed
+        elif h < 1080:
+            bonus -= 0.06                      # landscape crop will be soft
+    if c["source"] == "NASA" and scene.get("space"):
+        bonus += 0.06
+    if scene.get("prefer_ai"):
+        bonus -= 0.08
+    return bonus
+
+
+def rank_candidates(scene, cands, need_seconds):
+    if not cands:
+        return []
+    target = f"{scene['visual']}. {scene['queries'][0]}"
+    sims = similarity_scores(target, [c["text"] or "" for c in cands])
+    ranked = []
+    for c, s in zip(cands, sims):
+        if s < MIN_SEMANTIC_SCORE:
+            continue
+        c = dict(c, sim=round(s, 3), score=round(s + _quality_bonus(c, scene, need_seconds), 3))
+        ranked.append(c)
+    ranked.sort(key=lambda c: c["score"], reverse=True)
+    return ranked
+
+
+def _thumb_bytes(url, tmp):
+    if not url or not download(url, tmp, timeout=20, max_bytes=8 * 1024 * 1024):
+        return None
+    small = tmp + ".s.jpg"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", tmp, "-vf",
+                    "scale=320:320:force_original_aspect_ratio=decrease", "-frames:v", "1",
+                    "-q:v", "5", small], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not os.path.exists(small):
+        return None
+    with open(small, "rb") as f:
+        return f.read()
+
+
+def vision_rerank(scenes, ranked_lists, work_dir):
+    """Let Gemini look at thumbnails; returns {scene_idx: [candidate ids best->worst]}."""
+    letters = "abcdefgh"
+    decisions = {}
+    batch = []
+    for i, ranked in enumerate(ranked_lists):
+        if ranked:
+            batch.append(i)
+    for start in range(0, len(batch), 5):
+        chunk = batch[start:start + 5]
+        parts = [{"text": "You are checking B-roll for a science video. For each scene, look at "
+                          "the numbered candidate thumbnails and rank ONLY the ones that clearly "
+                          "show the described subject (right animal/object/place, not just a "
+                          "similar mood). Exclude anything with visible text, logos, watermarks, "
+                          "people posing for the camera when the scene is not about people, or "
+                          "the wrong subject. An empty list means none fit.\n"}]
+        labels = {}
+        for i in chunk:
+            parts.append({"text": f"\nSCENE {i}: narration \"{scenes[i]['text']}\" — wanted shot: "
+                                  f"{scenes[i]['visual']}"})
+            for j, c in enumerate(ranked_lists[i][:CANDIDATES_PER_SCENE_FOR_VISION]):
+                img = _thumb_bytes(c["thumb"], os.path.join(work_dir, f"thumb_{i}_{j}"))
+                if not img:
+                    continue
+                label = f"{i}{letters[j]}"
+                labels[label] = c["id"]
+                parts.append({"text": f"candidate {label} ({c['kind']}):"})
+                parts.append(llm.image_part(img))
+        if not labels:
+            continue
+        parts.append({"text": '\nReturn JSON: {"scenes": [{"scene": 0, "ranking": ["0b", "0a"]}]}'})
+        out = llm.generate(parts, temperature=0.1, timeout=150)
+        for s in (out or {}).get("scenes", []) if isinstance(out, dict) else []:
+            try:
+                idx = int(s.get("scene"))
+            except (TypeError, ValueError):
+                continue
+            ids = [labels[l] for l in s.get("ranking", []) if l in labels]
+            decisions[idx] = ids
+    return decisions
+
+
+# ---------------------------------------------------------------------------
+# AI images
+# ---------------------------------------------------------------------------
+def _is_image(path):
+    if not os.path.exists(path) or os.path.getsize(path) < 10_000:
+        return False
+    with open(path, "rb") as f:
+        head = f.read(12)
+    return head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or head[8:12] == b"WEBP"
+
+
+def _pollinations(prompt, path):
+    full = (prompt.strip().rstrip(".") + ". Vertical 9:16, photorealistic, sharp focus, "
+            "natural colors, no text, no watermark")[:900]
+    q = urllib.parse.quote(full, safe="")
+    seed = random.randint(1, 10**8)
+    urls = []
+    if POLLINATIONS_API_KEY:
+        urls.append(f"https://gen.pollinations.ai/image/{q}?width=1080&height=1920&model=flux"
+                    f"&nologo=true&seed={seed}&key={POLLINATIONS_API_KEY}")
+    urls.append(f"https://image.pollinations.ai/prompt/{q}?width=1080&height=1920&model=flux"
+                f"&nologo=true&seed={seed}")
+    for url in urls:
+        for _ in range(2):
+            if download(url, path, timeout=120) and _is_image(path):
+                return True
+            time.sleep(4)
+    return False
+
+
+def _gemini_image(prompt, path):
+    if not GEMINI_KEY:
+        return False
+    import base64
+    parts = llm.generate(
+        [{"text": prompt + "\nVertical 9:16 photo-quality image. No text, labels or watermarks."}],
+        json_mode=False, temperature=0.8, models=[GEMINI_IMAGE_MODEL], timeout=180,
+        extra_config={"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "9:16"}})
+    for p in parts or []:
+        data = (p.get("inlineData") or p.get("inline_data") or {}).get("data")
+        if data:
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(data))
+            return _is_image(path)
+    return False
+
+
+def generate_ai_image(prompt, path):
+    for provider in AI_IMAGE_PROVIDERS:
+        fn = {"pollinations": _pollinations, "gemini": _gemini_image}.get(provider)
+        if fn and fn(prompt, path):
+            print(f"   🎨 AI image via {provider}")
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+def _fetch_asset(c, scene_idx, work_dir):
+    url = c["url"]
+    if c["source"] == "NASA":
+        url = _resolve_nasa(c)
+        if not url:
+            return None
+    ext = ".mp4" if c["kind"] == "video" else ".jpg"
+    path = os.path.join(work_dir, f"scene_{scene_idx}_{re.sub(r'[^a-z0-9-]', '', c['id'].lower())}{ext}")
+    if download(url, path, timeout=90):
+        if c["kind"] == "image" and not _is_image(path):
+            return None
+        return path
+    return None
+
+
+def find_media(scenes, durations, work_dir, skip=frozenset()):
+    """Returns list of dicts: {kind: video|image|color, path, source}.
+    Scenes in `skip` (already animated) get None and are not searched."""
+    os.makedirs(work_dir, exist_ok=True)
+    print("🔎 Searching stock libraries for the footage scenes...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        all_cands = list(pool.map(lambda s: [] if s[0] in skip else gather_candidates(s[1]),
+                                  enumerate(scenes)))
+
+    ranked_lists = []
+    for i, (scene, cands) in enumerate(zip(scenes, all_cands)):
+        ranked = rank_candidates(scene, cands, durations[i])
+        ranked_lists.append(ranked)
+        if i in skip:
+            continue
+        top = ranked[0] if ranked else None
+        print(f"   scene {i}: {len(cands)} found, {len(ranked)} relevant"
+              + (f" — best: [{top['source']} {top['kind']}] '{top['text'][:50]}' ({top['score']})" if top else ""))
+
+    order = {i: [c["id"] for c in r] for i, r in enumerate(ranked_lists)}
+    if VISION_RERANK and GEMINI_KEY and any(ranked_lists):
+        print("👁️ Gemini is checking thumbnails for real relevance...")
+        try:
+            decided = vision_rerank(scenes, ranked_lists, work_dir)
+            for i, ids in decided.items():
+                order[i] = ids          # may be [] => nothing fits => AI image
+        except Exception as exc:
+            print(f"   ⚠️ Vision check failed ({exc}); using embedding ranking.")
+
+    used, results = set(), []
+    for i, scene in enumerate(scenes):
+        if i in skip:
+            results.append(None)
+            continue
+        by_id = {c["id"]: c for c in ranked_lists[i]}
+        # long scenes get two different shots (cut mid-scene on a word) for Shorts pacing
+        want = 2 if durations[i] > SPLIT_SHOT_SECONDS else 1
+        picked = []
+        for cid in order.get(i, []):
+            if len(picked) >= want:
+                break
+            if cid in used or cid not in by_id:
+                continue
+            path = _fetch_asset(by_id[cid], i, work_dir)
+            if path:
+                picked.append(dict(by_id[cid], path=path))
+                used.add(cid)
+        if picked:
+            chosen = picked[0]
+            print(f"   ✅ scene {i}: {chosen['source']} {chosen['kind']} — {chosen['text'][:60]}"
+                  + (f"  (+2nd shot: {picked[1]['text'][:40]})" if len(picked) > 1 else ""))
+            media = {"kind": chosen["kind"], "path": chosen["path"], "source": chosen["source"]}
+            if len(picked) > 1:
+                media["alt"] = {"kind": picked[1]["kind"], "path": picked[1]["path"],
+                                "source": picked[1]["source"]}
+            results.append(media)
+            continue
+        path = os.path.join(work_dir, f"scene_{i}_ai.jpg")
+        print(f"   🎨 scene {i}: no stock match, generating: {scene['image_prompt'][:70]}...")
+        if generate_ai_image(scene["image_prompt"], path):
+            results.append({"kind": "image", "path": path, "source": "AI"})
+        else:
+            results.append({"kind": "color", "path": None, "source": "none"})
+    return results

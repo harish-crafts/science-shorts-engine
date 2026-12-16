@@ -1,0 +1,97 @@
+name: Daily Science Short
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Publish to YouTube/Instagram (false = render only, download from artifacts)"
+        type: boolean
+        default: true
+      topic:
+        description: "Optional article URL to use instead of auto-picking"
+        type: string
+        required: false
+  schedule:
+    - cron: '0 10 * * *'
+
+permissions:
+  contents: write   # to commit posted.txt / usage.json (dedupe state)
+
+concurrency:
+  group: daily-short
+  cancel-in-progress: false
+
+jobs:
+  make-short:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # no git token left on disk while AI-generated Manim code runs;
+          # the final step pushes with the token passed explicitly
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'     # kokoro does not support 3.13 yet
+          cache: 'pip'
+
+      - name: System packages (ffmpeg, espeak-ng for Kokoro, cairo/pango for animations)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng libcairo2-dev libpango1.0-dev pkg-config
+
+      - name: Cache AI models (Kokoro, Whisper, embeddings)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-models-v2
+
+      - name: Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Make the video
+        env:
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          PEXELS_KEY: ${{ secrets.PEXELS_KEY }}
+          PIXABAY_KEY: ${{ secrets.PIXABAY_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          YOUTUBE_TOKEN: ${{ secrets.YOUTUBE_TOKEN }}
+          INSTA_USER: ${{ secrets.INSTA_USER }}
+          INSTA_PASS: ${{ secrets.INSTA_PASS }}
+          UPLOAD: ${{ github.event_name != 'workflow_dispatch' || inputs.upload }}
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          ARGS=()
+          if [ "$UPLOAD" = "false" ]; then ARGS+=(--no-upload); fi
+          if [ -n "$TOPIC" ]; then ARGS+=(--topic "$TOPIC"); fi
+          python main.py "${ARGS[@]}"
+
+      # Videos go to workflow artifacts (kept 7 days) instead of being committed:
+      # committing MP4s makes the git repo grow forever.
+      - name: Save video as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-${{ github.run_number }}
+          path: output/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Commit dedupe state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add posted.txt usage.json
+          git diff --cached --quiet || git commit -m "state: update posted list [skip ci]"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:${{ github.ref_name }} || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
