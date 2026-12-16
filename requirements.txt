@@ -1,6 +1,8 @@
 # Install CPU-only torch first to keep CI fast:
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
-torch
+#   pip install "torch>=2.6,<2.10" --index-url https://download.pytorch.org/whl/cpu
+# Pinned below 2.10: newer PyTorch dropped torch.jit.script, which spaCy's
+# curated-transformers plugin (loaded by Kokoro's text processor) still imports.
+torch>=2.6,<2.10
 sentence-transformers
 faster-whisper
 kokoro>=0.9.4

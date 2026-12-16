@@ -13,7 +13,11 @@ from datetime import datetime
 
 from config import (GEMINI_KEY, GEMINI_MODELS, MAX_DAILY_CALLS, USAGE_FILE,
                     MIN_SECONDS_BETWEEN_CALLS)
-from net import session
+import requests
+
+# Plain session for Gemini: our own loop handles 429/5xx by switching models, so
+# urllib3's automatic retries (which ended in "RetryError") are not wanted here.
+session = requests.Session()
 
 _API = "https://generativelanguage.googleapis.com/v1beta/models"
 _last_call = 0.0

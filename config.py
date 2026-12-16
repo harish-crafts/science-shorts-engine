@@ -135,8 +135,6 @@ SCIENCE_FEEDS = [
     "https://www.sciencealert.com/feed",
     "https://www.sciencedaily.com/rss/top/science.xml",
     "https://www.livescience.com/feeds/all",
-    "https://www.newscientist.com/feed/home/",
-    "https://www.iflscience.com/rss",
 ]
 ENTRIES_PER_FEED = 8
 CANDIDATES_FOR_ANALYST = 20
